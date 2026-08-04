@@ -250,6 +250,7 @@ struct _GstSplitMuxSink
 
   /* Async finalize options */
   gboolean async_finalize;
+  gboolean no_clobber;
   gchar *muxer_factory;
   gchar *muxer_preset;
   GstStructure *muxer_properties;

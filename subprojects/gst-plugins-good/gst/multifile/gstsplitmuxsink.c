@@ -73,6 +73,7 @@
 #endif
 
 #include <string.h>
+#include <unistd.h>
 #include <glib/gstdio.h>
 #include <gst/video/video.h>
 #include "gstsplitmuxsink.h"
@@ -102,6 +103,7 @@ enum
   PROP_0,
   PROP_LOCATION,
   PROP_START_INDEX,
+  PROP_NO_CLOBBER,
   PROP_MAX_SIZE_TIME,
   PROP_MAX_SIZE_BYTES,
   PROP_MAX_SIZE_TIMECODE,
@@ -135,6 +137,7 @@ enum
 #define DEFAULT_RESET_MUXER TRUE
 #define DEFAULT_ASYNC_FINALIZE FALSE
 #define DEFAULT_START_INDEX 0
+#define DEFAULT_NO_CLOBBER FALSE
 
 typedef struct _AsyncEosHelper
 {
@@ -246,6 +249,8 @@ static void mq_stream_ctx_free (MqStreamCtx * ctx);
 static void grow_blocked_queues (GstSplitMuxSink * splitmux);
 
 static void gst_splitmux_sink_ensure_max_files (GstSplitMuxSink * splitmux);
+static gint gst_splitmux_sink_get_next_available_fragment_id (GstSplitMuxSink *
+    splitmux);
 static GstElement *create_element (GstSplitMuxSink * splitmux,
     const gchar * factory, const gchar * name, gboolean locked);
 
@@ -486,6 +491,12 @@ gst_splitmux_sink_class_init (GstSplitMuxSinkClass * klass)
           "Start value of fragment index.",
           0, G_MAXINT, DEFAULT_START_INDEX,
           G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
+  g_object_class_install_property (gobject_class, PROP_NO_CLOBBER,
+      g_param_spec_boolean ("no-clobber", "Avoid overwriting existing files",
+          "Start writing fragments at the first template-derived filename that "
+          "does not already exist, so existing output files are not overwritten. "
+          "Only applies when output naming uses the 'location' template string.",
+          DEFAULT_NO_CLOBBER, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
   /**
    * GstSplitMuxSink::muxer-pad-map
@@ -640,6 +651,7 @@ gst_splitmux_sink_init (GstSplitMuxSink * splitmux)
   splitmux->alignment_threshold = DEFAULT_ALIGNMENT_THRESHOLD;
   splitmux->use_robust_muxing = DEFAULT_USE_ROBUST_MUXING;
   splitmux->reset_muxer = DEFAULT_RESET_MUXER;
+  splitmux->no_clobber = DEFAULT_NO_CLOBBER;
 
   splitmux->threshold_timecode_str = NULL;
 
@@ -793,6 +805,11 @@ gst_splitmux_sink_set_property (GObject * object, guint prop_id,
     case PROP_START_INDEX:
       GST_OBJECT_LOCK (splitmux);
       splitmux->start_index = g_value_get_int (value);
+      GST_OBJECT_UNLOCK (splitmux);
+      break;
+    case PROP_NO_CLOBBER:
+      GST_OBJECT_LOCK (splitmux);
+      splitmux->no_clobber = g_value_get_boolean (value);
       GST_OBJECT_UNLOCK (splitmux);
       break;
     case PROP_MAX_SIZE_BYTES:
@@ -972,6 +989,11 @@ gst_splitmux_sink_get_property (GObject * object, guint prop_id,
     case PROP_START_INDEX:
       GST_OBJECT_LOCK (splitmux);
       g_value_set_int (value, splitmux->start_index);
+      GST_OBJECT_UNLOCK (splitmux);
+      break;
+    case PROP_NO_CLOBBER:
+      GST_OBJECT_LOCK (splitmux);
+      g_value_set_boolean (value, splitmux->no_clobber);
       GST_OBJECT_UNLOCK (splitmux);
       break;
     case PROP_MAX_SIZE_BYTES:
@@ -4323,6 +4345,34 @@ gst_splitmux_sink_reset (GstSplitMuxSink * splitmux)
       gst_video_time_code_free);
 }
 
+/* Return the first fragment index (>= start_index) whose template-derived
+ * filename does not already exist, so existing files are not overwritten. */
+static gint
+gst_splitmux_sink_get_next_available_fragment_id (GstSplitMuxSink * splitmux)
+{
+  gint i;
+
+  if (splitmux->location == NULL)
+    return splitmux->start_index;
+
+  for (i = splitmux->start_index; i < G_MAXINT; i++) {
+    gchar *fname;
+
+    fname = multifile_utils_printf_string_from_template (splitmux,
+        splitmux->location, i);
+    if (fname == NULL)
+      return splitmux->start_index;
+
+    if (g_access (fname, F_OK) != 0) {
+      g_free (fname);
+      return i;
+    }
+    g_free (fname);
+  }
+
+  return splitmux->start_index;
+}
+
 static GstStateChangeReturn
 gst_splitmux_sink_change_state (GstElement * element, GstStateChange transition)
 {
@@ -4340,7 +4390,9 @@ gst_splitmux_sink_change_state (GstElement * element, GstStateChange transition)
       g_signal_emit (splitmux, signals[SIGNAL_MUXER_ADDED], 0, splitmux->muxer);
       g_signal_emit (splitmux, signals[SIGNAL_SINK_ADDED], 0, splitmux->sink);
       GST_SPLITMUX_UNLOCK (splitmux);
-      splitmux->next_fragment_id = splitmux->start_index;
+      splitmux->next_fragment_id = splitmux->no_clobber ?
+          gst_splitmux_sink_get_next_available_fragment_id (splitmux) :
+          splitmux->start_index;
       break;
     }
     case GST_STATE_CHANGE_READY_TO_PAUSED:{
